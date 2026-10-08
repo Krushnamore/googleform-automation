@@ -1,0 +1,10 @@
+{
+  "form_url": "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/farmer_register.php?Eventcode=RS7698-1911268",
+  "event_code": "RS7698-1911268",
+  "test_only": false,
+  "verification_column_required": false,
+  "auto_submit_after_fill": true,
+  "telhara_latitude": 21.02694,
+  "telhara_longitude": 76.83889,
+  "note": "Reference only. Runtime settings are in farmer_registration.py."
+}

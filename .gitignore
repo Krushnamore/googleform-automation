@@ -1,0 +1,17 @@
+venv/
+__pycache__/
+*.pyc
+
+.env
+.env.*
+
+*.xlsx
+submitted_log.csv
+
+*.png
+*.jpg
+*.jpeg
+*.log
+
+playwright-report/
+test-results/
