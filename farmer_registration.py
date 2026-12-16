@@ -1,25 +1,21 @@
 """
-Rasi Seeds - MFD Farmer Registration  (TEST MODE ONLY)
-
-Flow per farmer:
-    Excel row -> set row coordinates -> open form -> fill exact fields (including District & Village)
-    -> click Submit -> confirm success -> continue to the next farmer
-
-By default this script automatically submits every eligible Excel row immediately
-after filling. No Verification column is required. Use --dry-run to fill only.
-The Excel data contains synthetic [TEST] values and must not be submitted
-as real farmer information.
+Rasi Seeds - MFD Farmer Registration (Final Optimized Version - No Screenshots)
 
 Usage (from D:\\Rasi_MFD_Automation):
-    python farmer_registration.py            # start at record 1
+    python farmer_registration.py            # fast headless submit mode
     python farmer_registration.py 5          # start at Excel record 5
+    python farmer_registration.py --show     # show visible browser window
     python farmer_registration.py --dry-run  # fill only; never submit
+    python farmer_registration.py --demo     # test against built-in local demo form URL
 """
 
 import datetime
+import http.server
+import json
 import os
-import re
+import socketserver
 import sys
+import threading
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -30,30 +26,62 @@ from playwright.sync_api import (
 )
 
 # --------------------------------------------------------------------------
-# SETTINGS
+# LOAD CONFIGURATION
 # --------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+
+DEFAULT_CONFIG = {
+    "form_url": (
+        "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/"
+        "farmer_register.php?Eventcode=RS7698-1911307&nocache=1797323132065"
+    ),
+    "event_code": "RS7698-1911307",
+    "excel_file": "Rasi_MFD_Farmer_Registration_Final_English.xlsx",
+    "sheet_name": "Form_Test_Data",
+    "log_sheet_name": "Submitted_Log",
+    "fill_gps_from_excel": True,
+    "max_consecutive_failures": 3,
+    "headless": True,
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            user_cfg = json.load(f)
+            cfg.update({k: v for k, v in user_cfg.items() if k in cfg})
+    return cfg
+
+
+CFG = load_config()
 
 TEST_ONLY = "--dry-run" in sys.argv
+DEMO_MODE = "--demo" in sys.argv
+SHOW_BROWSER = (
+    "--show" in sys.argv
+    or os.environ.get("RASI_HEADLESS") == "0"
+    or not CFG["headless"]
+)
 
-BASE_DIR = Path(__file__).resolve().parent
-SUBMIT_LOG = BASE_DIR / "submitted_log.csv"  # records already submitted (prevents duplicates)
-EXCEL_FILE = BASE_DIR / "Rasi_MFD_Farmer_Registration_Final_English.xlsx"
-SHEET_NAME = "Form_Test_Data"
-FORM_URL = "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/farmer_register.php?Eventcode=RS7698-1911307&nocache=1797323132065"
-EVENT_CODE = "RS7698-1911307"
+EXCEL_FILE = BASE_DIR / CFG["excel_file"]
+SHEET_NAME = CFG["sheet_name"]
+LOG_SHEET_NAME = CFG["log_sheet_name"]
+FILL_GPS_FROM_EXCEL = bool(CFG["fill_gps_from_excel"])
+MAX_CONSECUTIVE_FAILURES = int(CFG["max_consecutive_failures"])
 
-# Latitude, longitude, and location fallback fields (district, city, pincode, state)
-# are read directly from each row in the Excel sheet.
-FILL_GPS_FROM_EXCEL = True
+DEMO_PORT = 8765
+DEMO_FORM_URL = (
+    f"http://127.0.0.1:{DEMO_PORT}/farmer_register.php"
+    f"?Eventcode={CFG['event_code']}&nocache=1"
+)
+FORM_URL = DEMO_FORM_URL if DEMO_MODE else CFG["form_url"]
 
-VIEW_SECONDS = 4
-MAX_CONSECUTIVE_FAILURES = 3  # stop automatically if the form keeps failing
+VIEW_SECONDS = 1.5
+NAV_TIMEOUT_MS = 20000
+FORM_TIMEOUT_MS = 15000
 
-NAV_TIMEOUT_MS = 30000
-FORM_TIMEOUT_MS = 30000
-HEADLESS = os.environ.get("RASI_HEADLESS", "0") == "1"  # leave unset for a visible browser
-
-# Excel header text -> must match the workbook exactly.
 COL = {
     "name": "Name",
     "surname": "Surname",
@@ -72,12 +100,62 @@ COL = {
     "event": "Event Code",
 }
 
+# --------------------------------------------------------------------------
+# BUILT-IN DEMO SERVER (--demo)
+# --------------------------------------------------------------------------
+DEMO_HTML = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Demo Rasi Seeds Farmer Registration</title></head>
+<body>
+  <h2>Demo Rasi Seeds Farmer Registration Form</h2>
+  <form id="regForm" onsubmit="event.preventDefault(); document.getElementById('status').innerText='Registration successful!'; this.reset();">
+    <input id="name" name="name" placeholder="Name" required><br>
+    <input id="surname" name="surname" placeholder="Surname" required><br>
+    <input id="mobile" name="mobile" placeholder="Mobile" required><br>
+    <select id="village" name="village">
+      <option value="">-- Select Village --</option>
+      <option value="Telhara">Telhara</option>
+      <option value="others">Others</option>
+    </select><br>
+    <input id="village_others" name="village_others" placeholder="Other Village"><br>
+    <input id="land" name="land" placeholder="Land"><br>
+    <select id="rasi_product" name="rasi_product"><option value="yes">Yes</option><option value="no">No</option></select><br>
+    <select id="nonrasi_product" name="nonrasi_product"><option value="yes">Yes</option><option value="no">No</option></select><br>
+    <input id="cotton_sown" name="cotton_sown" placeholder="Cotton Packets"><br>
+    <input id="latitude" name="latitude" readonly><br>
+    <input id="longitude" name="longitude" readonly><br>
+    <input id="district" name="district" readonly><br>
+    <input id="city" name="city" value="DemoCity" readonly><br>
+    <input id="pincode" name="pincode" readonly><br>
+    <input id="state" name="state" readonly><br>
+    <button type="submit">Submit</button>
+  </form>
+  <p id="status"></p>
+</body>
+</html>"""
+
+
+def start_demo_server():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(DEMO_HTML.encode("utf-8"))
+
+        def log_message(self, format, *args):
+            pass
+
+    server = socketserver.TCPServer(("127.0.0.1", DEMO_PORT), Handler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server
+
 
 # --------------------------------------------------------------------------
-# HELPERS
+# HELPERS & EXCEL SHEET LOGGING
 # --------------------------------------------------------------------------
 def clean(value):
-    """Excel cell -> tidy string (no '5.0' for whole numbers, no None)."""
     if value is None:
         return ""
     if isinstance(value, float) and value.is_integer():
@@ -86,7 +164,6 @@ def clean(value):
 
 
 def yes_no(value):
-    """'Yes'/'No' (any case) -> 'yes'/'no' (the <option value> on the site)."""
     v = clean(value).lower()
     if v in ("yes", "y", "true", "1"):
         return "yes"
@@ -96,7 +173,6 @@ def yes_no(value):
 
 
 def get_row_coords(row):
-    """Extract numeric (latitude, longitude) from the Excel row."""
     lat_str = clean(row[COL["lat"]])
     lon_str = clean(row[COL["lon"]])
     if not lat_str or not lon_str:
@@ -104,477 +180,338 @@ def get_row_coords(row):
     return float(lat_str), float(lon_str)
 
 
-def load_rows():
+def open_workbook_and_rows():
+    """Load rows, read already-submitted mobiles, and prepare Excel log columns."""
     if not EXCEL_FILE.exists():
         raise FileNotFoundError(f"Excel file not found: {EXCEL_FILE}")
 
-    wb = load_workbook(EXCEL_FILE, data_only=True, read_only=True)
+    wb = load_workbook(EXCEL_FILE)
     if SHEET_NAME not in wb.sheetnames:
         raise KeyError(f"Sheet {SHEET_NAME!r} not found. Sheets: {wb.sheetnames}")
-    print(f"Using Excel sheet: {SHEET_NAME}")
 
     ws = wb[SHEET_NAME]
-    all_rows = list(ws.iter_rows(values_only=True))
-    headers = [clean(h) for h in all_rows[0]]
-    print(f"Found {len([h for h in headers if h])} Excel columns.")
+    headers = [clean(cell.value) for cell in ws[1]]
 
     missing = [c for c in COL.values() if c not in headers]
     if missing:
         raise KeyError(f"Missing Excel columns: {missing}\nFound: {headers}")
 
-    rows = []
-    for r in all_rows[1:]:
-        if all(c is None or clean(c) == "" for c in r):
-            continue  # skip blank lines
-        rows.append(dict(zip(headers, r)))
-    wb.close()
-    return rows
+    if "Submission Status" not in headers:
+        headers.append("Submission Status")
+        ws.cell(row=1, column=len(headers), value="Submission Status")
+    if "Submitted At" not in headers:
+        headers.append("Submitted At")
+        ws.cell(row=1, column=len(headers), value="Submitted At")
 
+    status_col_idx = headers.index("Submission Status") + 1
+    time_col_idx = headers.index("Submitted At") + 1
 
-def data_warnings(row):
-    """Sanity checks on the Excel data. Returns a list of warning strings."""
-    warns = []
-    mobile = re.sub(r"\D", "", clean(row[COL["mobile"]]))
-    if len(mobile) != 10:
-        warns.append(f"Mobile has {len(mobile)} digits (expected 10): {mobile!r}")
-    if not clean(row[COL["name"]]):
-        warns.append("Name is empty")
-    if not clean(row[COL["village"]]):
-        warns.append("Village is empty")
-    if not clean(row[COL["district"]]):
-        warns.append("District is empty")
-    try:
-        if int(float(clean(row[COL["cotton"]]))) != 3 * int(float(clean(row[COL["land"]]))):
-            warns.append("Cotton packets != 3 x land (dataset rule)")
-    except ValueError:
-        warns.append("Land / cotton packets are not numeric")
-    try:
-        get_row_coords(row)
-    except ValueError as exc:
-        warns.append(str(exc))
-    return warns
-
-
-def already_submitted():
-    if not SUBMIT_LOG.exists():
-        return set()
-    with open(SUBMIT_LOG, encoding="utf-8") as f:
-        return {line.split(",")[1] for line in f.read().splitlines()[1:] if "," in line}
-
-
-def log_submitted(idx, row):
-    new = not SUBMIT_LOG.exists()
-    with open(SUBMIT_LOG, "a", encoding="utf-8") as f:
-        if new:
-            f.write("time,mobile,row,name\n")
-        f.write(
-            f"{datetime.datetime.now().isoformat(timespec='seconds')},"
-            f"{clean(row[COL['mobile']])},{idx},"
-            f"{clean(row[COL['name']])} {clean(row[COL['surname']])}\n"
+    if LOG_SHEET_NAME not in wb.sheetnames:
+        log_ws = wb.create_sheet(title=LOG_SHEET_NAME)
+        log_ws.append(
+            ["Timestamp", "Excel Row", "Mobile No", "Farmer Name", "Village", "District", "Status"]
         )
+    else:
+        log_ws = wb[LOG_SHEET_NAME]
+
+    submitted_set = set()
+    for log_row in log_ws.iter_rows(min_row=2, values_only=True):
+        if (
+            log_row
+            and len(log_row) >= 7
+            and clean(log_row[2])
+            and clean(log_row[6]).lower() == "submitted"
+        ):
+            submitted_set.add(clean(log_row[2]))
+
+    rows = []
+    for excel_row_num in range(2, ws.max_row + 1):
+        vals = [ws.cell(row=excel_row_num, column=c + 1).value for c in range(len(headers))]
+        if all(v is None or clean(v) == "" for v in vals):
+            continue
+        row_dict = dict(zip(headers, vals))
+        row_dict["_excel_row"] = excel_row_num
+        if clean(row_dict.get("Submission Status")).lower() == "submitted":
+            submitted_set.add(clean(row_dict[COL["mobile"]]))
+        rows.append(row_dict)
+
+    return wb, ws, log_ws, rows, submitted_set, status_col_idx, time_col_idx
 
 
-def find_submit_button(page):
-    """Return the single visible submit control, or None (and print candidates)."""
-    cands = page.locator(
-        "button[type=submit], input[type=submit], button:has-text('Submit'), "
-        "input[value*='Submit' i], button:has-text('Register'), input[value*='Register' i]"
+def log_to_sheet(wb, ws, log_ws, row, status_col_idx, time_col_idx, submitted_set, status="Submitted"):
+    """Write status and timestamp directly into Form_Test_Data and Submitted_Log."""
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    excel_row_num = row["_excel_row"]
+    mobile = clean(row[COL["mobile"]])
+    full_name = f"{clean(row[COL['name']])} {clean(row[COL['surname']])}"
+
+    ws.cell(row=excel_row_num, column=status_col_idx, value=status)
+    ws.cell(row=excel_row_num, column=time_col_idx, value=timestamp)
+
+    log_ws.append(
+        [
+            timestamp,
+            excel_row_num,
+            mobile,
+            full_name,
+            clean(row[COL["village"]]),
+            clean(row[COL["district"]]),
+            status,
+        ]
     )
-    visible = [cands.nth(i) for i in range(cands.count()) if cands.nth(i).is_visible()]
-    if len(visible) == 1:
-        return visible[0]
-    print(f"Could not identify ONE Submit button (found {len(visible)}).")
-    for el in visible:
-        print("  candidate:", el.evaluate("e => e.outerHTML.slice(0, 160)"))
-    return None
+
+    try:
+        wb.save(EXCEL_FILE)
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Close '{EXCEL_FILE.name}' in Excel before running the script so logs can be saved."
+        ) from exc
+
+    if status == "Submitted":
+        submitted_set.add(mobile)
 
 
-def set_row_location(page, row):
-    """Set latitude/longitude and location fields (district, city, pincode,
-    state) from the Excel row, even if marked readonly by the site.
-    """
+# --------------------------------------------------------------------------
+# BROWSER FILL & SUBMIT
+# --------------------------------------------------------------------------
+def wait_for_site_ready(page):
+    page.wait_for_selector("#name", state="visible", timeout=FORM_TIMEOUT_MS)
+    if not DEMO_MODE:
+        try:
+            page.wait_for_function(
+                "() => { const c = document.querySelector('#city'); return c && c.value.trim() !== ''; }",
+                timeout=8000,
+            )
+        except PlaywrightTimeout:
+            pass
+
+
+def fill_all_fields_fast(page, row):
+    """Fill every text, select, and location field in a single browser round-trip."""
     lat, lon = get_row_coords(row)
-    district = clean(row[COL["district"]])
-    city = clean(row[COL["city"]])
-    pincode = clean(row[COL["pincode"]])
-    state = clean(row[COL["state"]])
+    payload = {
+        "name": clean(row[COL["name"]]),
+        "surname": clean(row[COL["surname"]]),
+        "mobile": clean(row[COL["mobile"]]),
+        "village": clean(row[COL["village"]]),
+        "land": clean(row[COL["land"]]),
+        "rasi": yes_no(row[COL["rasi"]]),
+        "nonrasi": yes_no(row[COL["nonrasi"]]),
+        "cotton": clean(row[COL["cotton"]]),
+        "lat": str(lat),
+        "lon": str(lon),
+        "district": clean(row[COL["district"]]),
+        "city": clean(row[COL["city"]]),
+        "pincode": clean(row[COL["pincode"]]),
+        "state": clean(row[COL["state"]]),
+        "fill_gps": FILL_GPS_FROM_EXCEL,
+    }
 
-    result = page.evaluate(
-        """([lat, lon, district, city, pincode, state]) => {
-        const set = (id, value, force = false) => {
-            const el = document.querySelector(id);
-            if (!el || value === '') return false;
-            if (force || !el.value || el.value.trim() === '') {
-                el.removeAttribute('readonly');
-                if (el.tagName === 'SELECT') {
-                    const norm = String(value).trim().toLowerCase();
-                    let matched = false;
-                    for (const opt of el.options) {
-                        if (opt.text.trim().toLowerCase() === norm || opt.value.trim().toLowerCase() === norm) {
-                            el.value = opt.value;
-                            matched = true;
-                            break;
-                        }
+    page.evaluate(
+        """(d) => {
+        const setVal = (sel, val, force = true) => {
+            const el = document.querySelector(sel);
+            if (!el || val === '') return false;
+            if (!force && el.value && el.value.trim() !== '') return true;
+            el.removeAttribute('readonly');
+            if (el.tagName === 'SELECT') {
+                const norm = String(val).trim().toLowerCase();
+                for (const opt of el.options) {
+                    if (opt.text.trim().toLowerCase() === norm || opt.value.trim().toLowerCase() === norm) {
+                        el.value = opt.value;
+                        break;
                     }
-                    if (!matched) el.value = String(value);
-                } else {
-                    el.value = String(value);
                 }
-                el.dispatchEvent(new Event('input', {bubbles: true}));
-                el.dispatchEvent(new Event('change', {bubbles: true}));
+            } else {
+                el.value = String(val);
             }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
             return true;
         };
-        return {
-            lat: set('#latitude', lat, true),
-            lon: set('#longitude', lon, true),
-            district: set('#district', district, true),
-            city: set('#city', city, false),
-            pincode: set('#pincode', pincode, false),
-            state: set('#state', state, false),
-        };
-    }""",
-        [lat, lon, district, city, pincode, state],
-    )
-    print(
-        f"Excel location set: lat={lat}, lon={lon}, district={district!r} "
-        f"(fields found: {result})"
-    )
-    return bool(result.get("lat") and result.get("lon"))
 
+        if (d.fill_gps) {
+            setVal('#latitude', d.lat, true);
+            setVal('#longitude', d.lon, true);
+            setVal('#district', d.district, true);
+            setVal('#city', d.city, false);
+            setVal('#pincode', d.pincode, false);
+            setVal('#state', d.state, false);
+        }
 
-def submission_success(page, dialog_messages):
-    """Best-effort confirmation that the website accepted the submission."""
-    page.wait_for_timeout(3000)
-    url = page.url.lower()
-    if any(k in url for k in ("success", "thank", "thankyou", "registered", "registration")):
-        return True
-    text = ""
-    try:
-        text = page.locator("body").inner_text(timeout=5000).lower()
-    except Exception:
-        pass
-    success_words = (
-        "successfully",
-        "registration successful",
-        "registered successfully",
-        "thank you",
-        "submitted successfully",
-        "success",
-    )
-    if any(k in text for k in success_words):
-        return True
-    if any(any(k in m.lower() for k in success_words) for m in dialog_messages):
-        return True
-    try:
-        name_value = page.locator("#name").input_value().strip()
-        if name_value == "":
-            return True
-    except Exception:
-        pass
-    return False
+        setVal('#name', d.name);
+        setVal('#surname', d.surname);
+        setVal('#mobile', d.mobile);
 
-
-def submit_current(page, idx, row, dialog_messages):
-    """Click Submit, wait for success, and confirm row coordinates."""
-    btn = find_submit_button(page)
-    if btn is None:
-        save_shot(page, f"submit_button_not_found_row_{idx}.png")
-        return False
-    print("Submit button:", btn.evaluate("e => e.outerHTML.slice(0, 160)"))
-    btn.click(timeout=10000)
-    print("Submit button clicked automatically.")
-    if not submission_success(page, dialog_messages):
-        print("WARNING: could not confirm a successful submission; NOT logging as submitted.")
-        save_shot(page, f"submission_not_confirmed_row_{idx}.png")
-        return False
-    print("Submission appears successful.")
-    set_row_location(page, row)
-    save_shot(page, f"submitted_row_{idx}.png")
-    log_submitted(idx, row)
-    return True
-
-
-def save_shot(page, filename):
-    try:
-        path = BASE_DIR / filename
-        page.screenshot(path=str(path), full_page=True)
-        print(f"  Screenshot saved: {path}")
-    except Exception as exc:  # a screenshot failure must not hide the real error
-        print(f"  (could not save screenshot: {exc})")
-
-
-def set_text(page, selector, value):
-    """Fill an editable text input (raises a clear error if it is locked)."""
-    page.locator(selector).fill(value, timeout=8000)
-    print(f"Filled {selector} = {value}")
-
-
-def wait_for_site_ready(page):
-    """The site reloads itself (adds ?nocache=...) and then looks up the
-    location. Filling before that finishes gets wiped. Wait for it.
-    """
-    try:
-        page.wait_for_url(re.compile(r"nocache="), timeout=8000)
-        print("Site added its nocache parameter (page reloaded).")
-    except PlaywrightTimeout:
-        print("(no nocache reload seen; continuing)")
-    page.wait_for_load_state("load", timeout=NAV_TIMEOUT_MS)
-    page.wait_for_selector("#name", state="visible", timeout=FORM_TIMEOUT_MS)
-    try:
-        page.wait_for_function(
-            "() => { const c = document.querySelector('#city');"
-            " return c && c.value.trim() !== ''; }",
-            timeout=20000,
-        )
-        print("Site finished its location lookup.")
-    except PlaywrightTimeout:
-        print("WARNING: the site did not fill City within 20s (location lookup).")
-    page.wait_for_timeout(1500)  # let any last script settle
-
-
-# --------------------------------------------------------------------------
-# FILL + VERIFY
-# --------------------------------------------------------------------------
-def fill_farmer(page, row):
-    name = clean(row[COL["name"]])
-    surname = clean(row[COL["surname"]])
-    mobile = clean(row[COL["mobile"]])
-    village = clean(row[COL["village"]])
-    lat, lon = get_row_coords(row)
-
-    print("\n----------------------------------------------")
-    print("Filling farmer:")
-    print(f"  Name      : {name}")
-    print(f"  Surname   : {surname}")
-    print(f"  Mobile    : {mobile}")
-    print(f"  Village   : {village}")
-    print(f"  District  : {clean(row[COL['district']])}")
-    print(f"  Latitude  : {lat}")
-    print(f"  Longitude : {lon}")
-    print("----------------------------------------------\n")
-
-    if FILL_GPS_FROM_EXCEL:
-        set_row_location(page, row)
-        page.wait_for_timeout(500)  # allow any location-dependent dropdown scripts to settle
-
-    set_text(page, "#name", name)
-    set_text(page, "#surname", surname)
-    set_text(page, "#mobile", mobile)
-
-    # Village: match existing option if present; otherwise select "others" and fill #village_others
-    matched_val = page.evaluate(
-        """(target) => {
-        const sel = document.querySelector('#village');
-        if (!sel) return null;
-        const norm = target.trim().toLowerCase();
-        for (const opt of sel.options) {
-            if (opt.text.trim().toLowerCase() === norm || opt.value.trim().toLowerCase() === norm) {
-                return opt.value;
+        const vSel = document.querySelector('#village');
+        if (vSel) {
+            const normV = d.village.trim().toLowerCase();
+            let matched = null;
+            for (const opt of vSel.options) {
+                if (opt.text.trim().toLowerCase() === normV || opt.value.trim().toLowerCase() === normV) {
+                    matched = opt.value;
+                    break;
+                }
+            }
+            if (matched) {
+                vSel.value = matched;
+                vSel.dispatchEvent(new Event('change', { bubbles: true }));
+            } else {
+                vSel.value = 'others';
+                vSel.dispatchEvent(new Event('change', { bubbles: true }));
+                setVal('#village_others', d.village);
             }
         }
-        return null;
+
+        setVal('#land', d.land);
+        setVal('#rasi_product', d.rasi);
+        setVal('#nonrasi_product', d.nonrasi);
+        setVal('#cotton_sown', d.cotton);
+
+        if (d.fill_gps) {
+            setVal('#latitude', d.lat, true);
+            setVal('#longitude', d.lon, true);
+            setVal('#district', d.district, true);
+        }
     }""",
-        village,
+        payload,
     )
 
-    if matched_val:
-        page.locator("#village").select_option(value=matched_val)
-        page.locator("#village").dispatch_event("change")
-        print(f"Selected existing #village option = {matched_val!r}")
-    else:
-        page.locator("#village").select_option(value="others")
-        page.locator("#village").dispatch_event("change")
-        print("Selected #village = 'others'")
-        page.locator("#village_others").wait_for(state="visible", timeout=10000)
-        set_text(page, "#village_others", village)
-        page.locator("#village_others").dispatch_event("change")
 
-    set_text(page, "#land", clean(row[COL["land"]]))
+def submit_and_confirm(page, dialog_messages):
+    btn = page.locator(
+        "button[type=submit], input[type=submit], button:has-text('Submit'), button:has-text('Register')"
+    ).first
+    btn.click(timeout=8000)
 
-    rasi = yes_no(row[COL["rasi"]])
-    page.locator("#rasi_product").select_option(value=rasi)
-    print(f"Selected #rasi_product = {rasi}")
-
-    nonrasi = yes_no(row[COL["nonrasi"]])
-    page.locator("#nonrasi_product").select_option(value=nonrasi)
-    print(f"Selected #nonrasi_product = {nonrasi}")
-
-    set_text(page, "#cotton_sown", clean(row[COL["cotton"]]))
-
-    # Re-apply location fields once at the end so any village/form change event cannot wipe District
-    if FILL_GPS_FROM_EXCEL:
-        set_row_location(page, row)
-
-    print("\nForm filling completed.")
+    try:
+        page.wait_for_function(
+            """() => {
+                const url = location.href.toLowerCase();
+                if (['success','thank','registered'].some(k => url.includes(k))) return true;
+                const txt = (document.body.innerText || '').toLowerCase();
+                if (['successfully','thank you','success'].some(k => txt.includes(k))) return true;
+                const nameEl = document.querySelector('#name');
+                return nameEl && nameEl.value.trim() === '';
+            }""",
+            timeout=6000,
+        )
+        return True
+    except PlaywrightTimeout:
+        return any(
+            any(k in m.lower() for k in ("successfully", "thank you", "success"))
+            for m in dialog_messages
+        )
 
 
 # --------------------------------------------------------------------------
 # MAIN
 # --------------------------------------------------------------------------
 def main():
-    print("==============================================")
-    print("RASI SEEDS FARMER REGISTRATION AUTOMATION")
-    if TEST_ONLY:
-        print("TEST MODE - form will be filled only; nothing will be submitted")
-    else:
-        print("SUBMIT MODE - every eligible row is submitted automatically after filling")
-    print("==============================================\n")
+    demo_server = start_demo_server() if DEMO_MODE else None
+    if DEMO_MODE:
+        print(f"DEMO SERVER RUNNING AT: {DEMO_FORM_URL}")
 
-    rows = load_rows()
+    wb, ws, log_ws, rows, submitted_set, status_col_idx, time_col_idx = open_workbook_and_rows()
     total = len(rows)
-    print(f"\nLoaded {total} rows from {EXCEL_FILE.name}")
+    if total == 0:
+        print("No data rows found in Excel sheet.")
+        wb.close()
+        if demo_server:
+            demo_server.shutdown()
+        return
 
     start = 1
-    if len(sys.argv) > 1 and sys.argv[1].isdigit():
-        start = max(1, min(int(sys.argv[1]), total))
-        print(f"Starting at record {start}")
+    for arg in sys.argv[1:]:
+        if arg.isdigit():
+            start = max(1, min(int(arg), total))
 
     initial_lat, initial_lon = get_row_coords(rows[start - 1])
 
-    print("\nStarting Chromium...")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=HEADLESS)
+        browser = p.chromium.launch(headless=not SHOW_BROWSER)
         context = browser.new_context(
-            viewport={"width": 1366, "height": 900},
+            viewport={"width": 1280, "height": 800},
             locale="en-IN",
             geolocation={"latitude": initial_lat, "longitude": initial_lon},
             permissions=["geolocation"],
         )
-        page = context.new_page()
 
-        # The site throws its own JS errors (e.g. PerfectScrollbar). Ignore them.
-        page_errors = []
-        dialog_messages = []
-        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
-        page.on(
-            "framenavigated",
-            lambda fr: fr == page.main_frame and print(f"  [navigated] {fr.url[:110]}"),
+        # Block images, media, and fonts for fast page loads
+        context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in {"image", "media", "font"}
+            else route.continue_(),
         )
 
-        # Log and dismiss any alert()/confirm() so it can't freeze the script.
-        def handle_dialog(d):
-            dialog_messages.append(d.message)
-            print(f"  [site dialog] {d.message}")
-            d.accept()
-
-        page.on("dialog", handle_dialog)
+        page = context.new_page()
+        dialog_messages = []
+        page.on("dialog", lambda d: (dialog_messages.append(d.message), d.accept()))
 
         done, failed, streak = 0, [], 0
-        try:
-            for idx in range(start, total + 1):
-                row = rows[idx - 1]
-                full_name = f"{clean(row[COL['name']])} {clean(row[COL['surname']])}"
+        for idx in range(start, total + 1):
+            row = rows[idx - 1]
+            mobile = clean(row[COL["mobile"]])
+            full_name = f"{clean(row[COL['name']])} {clean(row[COL['surname']])}"
 
-                print("\n==============================================")
-                print(f"--- Row {idx}/{total}: {full_name} ---")
-                print("==============================================\n")
+            if not TEST_ONLY and mobile in submitted_set:
+                print(f"[{idx}/{total}] SKIPPED (already in sheet log): {full_name}")
+                continue
 
-                if not TEST_ONLY and clean(row[COL["mobile"]]) in already_submitted():
-                    print("SKIPPED: this mobile number is already in submitted_log.csv.")
-                    continue
-                if TEST_ONLY:
-                    print("NOTE: dry-run mode; the form will NOT be submitted.")
-                for w in data_warnings(row):
-                    print(f"WARNING: {w}")
+            try:
+                lat, lon = get_row_coords(row)
+                context.set_geolocation({"latitude": lat, "longitude": lon})
 
-                try:
-                    row_lat, row_lon = get_row_coords(row)
-                    context.set_geolocation({"latitude": row_lat, "longitude": row_lon})
-                    print(f"Browser geolocation set from Excel: latitude={row_lat}, longitude={row_lon}")
-                except ValueError as exc:
-                    print(f"\nERROR in Excel coordinates: {exc}")
-                    failed.append(idx)
-                    streak += 1
-                    if streak >= MAX_CONSECUTIVE_FAILURES:
-                        print(f"\nStopping: {streak} failures in a row.")
-                        break
-                    continue
-
-                # ---- open the form ------------------------------------
-                print("\nOpening Rasi Seeds form...")
-                try:
-                    page.goto(FORM_URL, wait_until="commit", timeout=NAV_TIMEOUT_MS)
-                    print("Page navigation started.")
-                    wait_for_site_ready(page)
-                    print("Form detected successfully.")
-                except (PlaywrightTimeout, PlaywrightError) as exc:
-                    print(f"\nERROR: the form did not load: {str(exc).splitlines()[0]}")
-                    try:
-                        print(f"Current URL: {page.url}")
-                    except Exception:
-                        pass
-                    save_shot(page, f"error_row_{idx}.png")
-                    failed.append(idx)
-                    streak += 1
-                    if streak >= MAX_CONSECUTIVE_FAILURES:
-                        print(f"\nStopping: {streak} failures in a row.")
-                        break
-                    continue
-
-                # ---- fill + submit -------------------------------------
-                try:
-                    fill_farmer(page, row)
-                    page.wait_for_timeout(1000)  # allow final form scripts to settle
-                    if not page.locator("#name").input_value().strip():
-                        print("\nThe site cleared the form after filling. Filling once more...")
-                        wait_for_site_ready(page)
-                        fill_farmer(page, row)
-                        page.wait_for_timeout(1000)
-                except (PlaywrightTimeout, PlaywrightError, ValueError) as exc:
-                    print(f"\nERROR while filling: {str(exc).splitlines()[0]}")
-                    save_shot(page, f"fill_error_row_{idx}.png")
-                    failed.append(idx)
-                    streak += 1
-                    if streak >= MAX_CONSECUTIVE_FAILURES:
-                        print(f"\nStopping: {streak} failures in a row.")
-                        break
-                    continue
+                page.goto(FORM_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                wait_for_site_ready(page)
+                fill_all_fields_fast(page, row)
 
                 if TEST_ONLY:
-                    print("\nDRY-RUN: form filled successfully; Submit was intentionally not clicked.")
+                    print(f"[{idx}/{total}] DRY-RUN FILLED: {full_name} ({mobile})")
+                    page.wait_for_timeout(int(VIEW_SECONDS * 1000))
                 else:
-                    print(f"\nAUTO SUBMIT: {full_name}  mobile {clean(row[COL['mobile']])}")
                     dialog_messages.clear()
-                    if not submit_current(page, idx, row, dialog_messages):
+                    if not submit_and_confirm(page, dialog_messages):
+                        print(f"[{idx}/{total}] WARNING - submission not confirmed: {full_name}")
+                        log_to_sheet(
+                            wb, ws, log_ws, row, status_col_idx, time_col_idx, submitted_set,
+                            status="Not Confirmed",
+                        )
                         failed.append(idx)
                         streak += 1
                         if streak >= MAX_CONSECUTIVE_FAILURES:
-                            print(f"\nStopping: {streak} submission failures in a row.")
                             break
                         continue
-                    print("Successful filing confirmed. Excel coordinates applied for this row.")
+
+                    log_to_sheet(
+                        wb, ws, log_ws, row, status_col_idx, time_col_idx, submitted_set,
+                        status="Submitted",
+                    )
+                    print(f"[{idx}/{total}] SUBMITTED & LOGGED TO SHEET: {full_name} ({mobile})")
 
                 done += 1
                 streak = 0
-                if TEST_ONLY:
-                    print(f"Showing the filled form for {VIEW_SECONDS}s before the next row...")
-                    page.wait_for_timeout(VIEW_SECONDS * 1000)
-            else:
-                print("\nReached the end of the dataset.")
-        except KeyboardInterrupt:
-            print("\nInterrupted by user.")
-        except PlaywrightError as exc:
-            print(f"\nBrowser/Playwright error: {str(exc).splitlines()[0]}")
-            print("(Was the browser window closed manually?)")
+            except (PlaywrightTimeout, PlaywrightError, ValueError) as exc:
+                err_msg = str(exc).splitlines()[0]
+                print(f"[{idx}/{total}] ERROR ({full_name}): {err_msg}")
+                if not TEST_ONLY:
+                    log_to_sheet(
+                        wb, ws, log_ws, row, status_col_idx, time_col_idx, submitted_set,
+                        status=f"Error: {err_msg[:60]}",
+                    )
+                failed.append(idx)
+                streak += 1
+                if streak >= MAX_CONSECUTIVE_FAILURES:
+                    break
 
-        print(f"\nSummary: {done} farmer(s) processed in this run.")
-        if failed:
-            print(f"Records needing attention (errors or mismatches): {sorted(set(failed))}")
+        browser.close()
 
-        if page_errors:
-            print(f"\n(Ignored {len(page_errors)} JavaScript error(s) from the website itself.)")
+    wb.close()
+    if demo_server:
+        demo_server.shutdown()
 
-        try:
-            input("\nPress ENTER to close the browser...")
-        except (EOFError, KeyboardInterrupt):
-            pass
-        try:
-            browser.close()
-        except Exception:
-            pass
-
-    print("\nDone." + (" Nothing was submitted." if TEST_ONLY else " See submitted_log.csv for what was submitted."))
+    print(f"\nFinished: {done} processed, {len(failed)} failed. Logs saved in {EXCEL_FILE.name}.")
 
 
 if __name__ == "__main__":

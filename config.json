@@ -1,9 +1,10 @@
 {
   "form_url": "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/farmer_register.php?Eventcode=RS7698-1911307&nocache=1797323132065",
   "event_code": "RS7698-1911307",
-  "test_only": true,
-  "verification_column_required": false,
-  "auto_submit_after_fill": true,
-  "location_source": "excel_sheet",
-  "note": "Reference only. Runtime settings are in farmer_registration.py."
+  "excel_file": "Rasi_MFD_Farmer_Registration_Final_English.xlsx",
+  "sheet_name": "Form_Test_Data",
+  "log_sheet_name": "Submitted_Log",
+  "fill_gps_from_excel": true,
+  "max_consecutive_failures": 3,
+  "headless": true
 }
