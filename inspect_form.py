@@ -1,38 +1,43 @@
 ﻿from playwright.sync_api import sync_playwright
 
-URL = "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/farmer_register.php?Eventcode=RS7698-1911268"
+URL = "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/farmer_register.php?Eventcode=RS7698-1911307&nocache=1797323132065"
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=False)
-    page = browser.new_page()
+    context = browser.new_context(
+        geolocation={"latitude": 20.67339, "longitude": 77.06176},
+        permissions=["geolocation"],
+    )
+    page = context.new_page()
 
     page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(5000)
+    page.wait_for_timeout(6000)  # allow nocache reload & geolocation lookup
 
-    print("\n================ FORM FIELDS ================\n")
+    print("\n================ FORM FIELDS & BUTTONS ================\n")
 
-    elements = page.locator("input, select, textarea")
+    elements = page.locator("input, select, textarea, button")
     count = elements.count()
 
-    print(f"Total fields: {count}\n")
+    print(f"Total elements: {count}\n")
 
     for i in range(count):
         el = elements.nth(i)
 
-        print(f"========== FIELD {i + 1} ==========")
-        print("TAG        :", el.evaluate("(e) => e.tagName"))
-        print("TYPE       :", el.get_attribute("type"))
-        print("ID         :", el.get_attribute("id"))
-        print("NAME       :", el.get_attribute("name"))
-        print("VALUE      :", el.get_attribute("value"))
+        print(f"========== ELEMENT {i + 1} ==========")
+        print("TAG         :", el.evaluate("(e) => e.tagName"))
+        print("TYPE        :", el.get_attribute("type"))
+        print("ID          :", el.get_attribute("id"))
+        print("NAME        :", el.get_attribute("name"))
+        print("VALUE       :", el.input_value() if el.evaluate("(e) => ['INPUT','SELECT','TEXTAREA'].includes(e.tagName)") else el.inner_text().strip())
+        print("READONLY    :", el.get_attribute("readonly"))
+        print("DISABLED    :", el.get_attribute("disabled"))
         print("PLACEHOLDER :", el.get_attribute("placeholder"))
-        print("ARIA-LABEL :", el.get_attribute("aria-label"))
-        print("CLASS      :", el.get_attribute("class"))
+        print("CLASS       :", el.get_attribute("class"))
 
         try:
-            print("VISIBLE    :", el.is_visible())
-        except:
-            print("VISIBLE    : ERROR")
+            print("VISIBLE     :", el.is_visible())
+        except Exception:
+            print("VISIBLE     : ERROR")
 
         print()
 

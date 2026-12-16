@@ -2,8 +2,8 @@
 Rasi Seeds - MFD Farmer Registration  (TEST MODE ONLY)
 
 Flow per farmer:
-    Excel row -> open form -> fill exact fields -> click Submit -> confirm success
-    -> set Telhara coordinates -> continue to the next farmer
+    Excel row -> set row coordinates -> open form -> fill exact fields (including District & Village)
+    -> click Submit -> confirm success -> continue to the next farmer
 
 By default this script automatically submits every eligible Excel row immediately
 after filling. No Verification column is required. Use --dry-run to fill only.
@@ -16,6 +16,7 @@ Usage (from D:\\Rasi_MFD_Automation):
     python farmer_registration.py --dry-run  # fill only; never submit
 """
 
+import datetime
 import os
 import re
 import sys
@@ -38,20 +39,12 @@ BASE_DIR = Path(__file__).resolve().parent
 SUBMIT_LOG = BASE_DIR / "submitted_log.csv"  # records already submitted (prevents duplicates)
 EXCEL_FILE = BASE_DIR / "Rasi_MFD_Farmer_Registration_Final_English.xlsx"
 SHEET_NAME = "Form_Test_Data"
+FORM_URL = "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/farmer_register.php?Eventcode=RS7698-1911307&nocache=1797323132065"
+EVENT_CODE = "RS7698-1911307"
 
-FORM_URL = os.environ.get(
-    "RASI_FORM_URL",
-    "https://corporate.rasiseeds.com/corporate/FarmerRegisteration/"
-    "farmer_register.php?Eventcode=RS7698-1911268",
-)
-EVENT_CODE = "RS7698-1911268"
-
-# Location fields (#latitude #longitude #city #district #pincode #state) and
-# #event_code are controlled by the website itself: it detects the location
-# and locks those fields. They are NOT written from Excel (the Excel GPS values
-# are synthetic). They are read back and reported for information only.
-FILL_GPS_FROM_EXCEL = False  # leave False; synthetic GPS must not be entered
-
+# Latitude, longitude, and location fallback fields (district, city, pincode, state)
+# are read directly from each row in the Excel sheet.
+FILL_GPS_FROM_EXCEL = True
 
 VIEW_SECONDS = 4
 MAX_CONSECUTIVE_FAILURES = 3  # stop automatically if the form keeps failing
@@ -59,11 +52,6 @@ MAX_CONSECUTIVE_FAILURES = 3  # stop automatically if the form keeps failing
 NAV_TIMEOUT_MS = 30000
 FORM_TIMEOUT_MS = 30000
 HEADLESS = os.environ.get("RASI_HEADLESS", "0") == "1"  # leave unset for a visible browser
-
-# Fixed location to use after each successful submission / for the next form.
-# Telhara, Akola, Maharashtra.
-TELHARA_LATITUDE = 21.02694
-TELHARA_LONGITUDE = 76.83889
 
 # Excel header text -> must match the workbook exactly.
 COL = {
@@ -107,6 +95,15 @@ def yes_no(value):
     raise ValueError(f"Cannot map {value!r} to yes/no")
 
 
+def get_row_coords(row):
+    """Extract numeric (latitude, longitude) from the Excel row."""
+    lat_str = clean(row[COL["lat"]])
+    lon_str = clean(row[COL["lon"]])
+    if not lat_str or not lon_str:
+        raise ValueError("Latitude or Longitude is empty in Excel row")
+    return float(lat_str), float(lon_str)
+
+
 def load_rows():
     if not EXCEL_FILE.exists():
         raise FileNotFoundError(f"Excel file not found: {EXCEL_FILE}")
@@ -144,11 +141,17 @@ def data_warnings(row):
         warns.append("Name is empty")
     if not clean(row[COL["village"]]):
         warns.append("Village is empty")
+    if not clean(row[COL["district"]]):
+        warns.append("District is empty")
     try:
         if int(float(clean(row[COL["cotton"]]))) != 3 * int(float(clean(row[COL["land"]]))):
             warns.append("Cotton packets != 3 x land (dataset rule)")
     except ValueError:
         warns.append("Land / cotton packets are not numeric")
+    try:
+        get_row_coords(row)
+    except ValueError as exc:
+        warns.append(str(exc))
     return warns
 
 
@@ -160,13 +163,15 @@ def already_submitted():
 
 
 def log_submitted(idx, row):
-    import datetime
     new = not SUBMIT_LOG.exists()
     with open(SUBMIT_LOG, "a", encoding="utf-8") as f:
         if new:
             f.write("time,mobile,row,name\n")
-        f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')},"
-                f"{clean(row[COL['mobile']])},{idx},{clean(row[COL['name']])} {clean(row[COL['surname']])}\n")
+        f.write(
+            f"{datetime.datetime.now().isoformat(timespec='seconds')},"
+            f"{clean(row[COL['mobile']])},{idx},"
+            f"{clean(row[COL['name']])} {clean(row[COL['surname']])}\n"
+        )
 
 
 def find_submit_button(page):
@@ -184,50 +189,86 @@ def find_submit_button(page):
     return None
 
 
-def set_telhara_location(page):
-    """Set the visible latitude/longitude fields to Telhara after submission.
-    The website may mark these inputs readonly; JS assignment is used so the
-    displayed values are changed even when normal fill() is blocked.
+def set_row_location(page, row):
+    """Set latitude/longitude and location fields (district, city, pincode,
+    state) from the Excel row, even if marked readonly by the site.
     """
-    result = page.evaluate("""([lat, lon]) => {
-        const set = (id, value) => {
+    lat, lon = get_row_coords(row)
+    district = clean(row[COL["district"]])
+    city = clean(row[COL["city"]])
+    pincode = clean(row[COL["pincode"]])
+    state = clean(row[COL["state"]])
+
+    result = page.evaluate(
+        """([lat, lon, district, city, pincode, state]) => {
+        const set = (id, value, force = false) => {
             const el = document.querySelector(id);
-            if (!el) return false;
-            el.value = String(value);
-            el.dispatchEvent(new Event('input', {bubbles: true}));
-            el.dispatchEvent(new Event('change', {bubbles: true}));
+            if (!el || value === '') return false;
+            if (force || !el.value || el.value.trim() === '') {
+                el.removeAttribute('readonly');
+                if (el.tagName === 'SELECT') {
+                    const norm = String(value).trim().toLowerCase();
+                    let matched = false;
+                    for (const opt of el.options) {
+                        if (opt.text.trim().toLowerCase() === norm || opt.value.trim().toLowerCase() === norm) {
+                            el.value = opt.value;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) el.value = String(value);
+                } else {
+                    el.value = String(value);
+                }
+                el.dispatchEvent(new Event('input', {bubbles: true}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+            }
             return true;
         };
-        return {lat: set('#latitude', lat), lon: set('#longitude', lon)};
-    }""", [TELHARA_LATITUDE, TELHARA_LONGITUDE])
-    print(f"Telhara location set: latitude={TELHARA_LATITUDE}, longitude={TELHARA_LONGITUDE} "
-          f"(lat field found={result.get('lat')}, lon field found={result.get('lon')})")
-    return bool(result.get('lat') and result.get('lon'))
+        return {
+            lat: set('#latitude', lat, true),
+            lon: set('#longitude', lon, true),
+            district: set('#district', district, true),
+            city: set('#city', city, false),
+            pincode: set('#pincode', pincode, false),
+            state: set('#state', state, false),
+        };
+    }""",
+        [lat, lon, district, city, pincode, state],
+    )
+    print(
+        f"Excel location set: lat={lat}, lon={lon}, district={district!r} "
+        f"(fields found: {result})"
+    )
+    return bool(result.get("lat") and result.get("lon"))
 
 
 def submission_success(page, dialog_messages):
     """Best-effort confirmation that the website accepted the submission."""
     page.wait_for_timeout(3000)
     url = page.url.lower()
-    if any(k in url for k in ('success', 'thank', 'thankyou', 'registered', 'registration')):
+    if any(k in url for k in ("success", "thank", "thankyou", "registered", "registration")):
         return True
-    text = ''
+    text = ""
     try:
-        text = page.locator('body').inner_text(timeout=5000).lower()
+        text = page.locator("body").inner_text(timeout=5000).lower()
     except Exception:
         pass
-    success_words = ('successfully', 'registration successful', 'registered successfully',
-                     'thank you', 'submitted successfully', 'success')
+    success_words = (
+        "successfully",
+        "registration successful",
+        "registered successfully",
+        "thank you",
+        "submitted successfully",
+        "success",
+    )
     if any(k in text for k in success_words):
         return True
     if any(any(k in m.lower() for k in success_words) for m in dialog_messages):
         return True
-    # Some PHP forms submit and remain on the same page without a visible message.
-    # Treat a completed navigation/form reset as success only if the submit control
-    # is no longer disabled and the form has been reset.
     try:
-        name_value = page.locator('#name').input_value().strip()
-        if name_value == '':
+        name_value = page.locator("#name").input_value().strip()
+        if name_value == "":
             return True
     except Exception:
         pass
@@ -235,7 +276,7 @@ def submission_success(page, dialog_messages):
 
 
 def submit_current(page, idx, row, dialog_messages):
-    """Click Submit, wait for success, then move the location to Telhara."""
+    """Click Submit, wait for success, and confirm row coordinates."""
     btn = find_submit_button(page)
     if btn is None:
         save_shot(page, f"submit_button_not_found_row_{idx}.png")
@@ -248,7 +289,7 @@ def submit_current(page, idx, row, dialog_messages):
         save_shot(page, f"submission_not_confirmed_row_{idx}.png")
         return False
     print("Submission appears successful.")
-    set_telhara_location(page)
+    set_row_location(page, row)
     save_shot(page, f"submitted_row_{idx}.png")
     log_submitted(idx, row)
     return True
@@ -271,7 +312,8 @@ def set_text(page, selector, value):
 
 def wait_for_site_ready(page):
     """The site reloads itself (adds ?nocache=...) and then looks up the
-    location. Filling before that finishes gets wiped. Wait for it."""
+    location. Filling before that finishes gets wiped. Wait for it.
+    """
     try:
         page.wait_for_url(re.compile(r"nocache="), timeout=8000)
         print("Site added its nocache parameter (page reloaded).")
@@ -299,24 +341,54 @@ def fill_farmer(page, row):
     surname = clean(row[COL["surname"]])
     mobile = clean(row[COL["mobile"]])
     village = clean(row[COL["village"]])
+    lat, lon = get_row_coords(row)
 
     print("\n----------------------------------------------")
     print("Filling farmer:")
-    print(f"  Name     : {name}")
-    print(f"  Surname  : {surname}")
-    print(f"  Mobile   : {mobile}")
-    print(f"  Village  : {village}")
+    print(f"  Name      : {name}")
+    print(f"  Surname   : {surname}")
+    print(f"  Mobile    : {mobile}")
+    print(f"  Village   : {village}")
+    print(f"  District  : {clean(row[COL['district']])}")
+    print(f"  Latitude  : {lat}")
+    print(f"  Longitude : {lon}")
     print("----------------------------------------------\n")
+
+    if FILL_GPS_FROM_EXCEL:
+        set_row_location(page, row)
+        page.wait_for_timeout(500)  # allow any location-dependent dropdown scripts to settle
 
     set_text(page, "#name", name)
     set_text(page, "#surname", surname)
     set_text(page, "#mobile", mobile)
 
-    # Village: choose "Others", wait for the hidden input to appear, then type.
-    page.locator("#village").select_option(value="others")
-    print("Selected #village = Others")
-    page.locator("#village_others").wait_for(state="visible", timeout=10000)
-    set_text(page, "#village_others", village)
+    # Village: match existing option if present; otherwise select "others" and fill #village_others
+    matched_val = page.evaluate(
+        """(target) => {
+        const sel = document.querySelector('#village');
+        if (!sel) return null;
+        const norm = target.trim().toLowerCase();
+        for (const opt of sel.options) {
+            if (opt.text.trim().toLowerCase() === norm || opt.value.trim().toLowerCase() === norm) {
+                return opt.value;
+            }
+        }
+        return null;
+    }""",
+        village,
+    )
+
+    if matched_val:
+        page.locator("#village").select_option(value=matched_val)
+        page.locator("#village").dispatch_event("change")
+        print(f"Selected existing #village option = {matched_val!r}")
+    else:
+        page.locator("#village").select_option(value="others")
+        page.locator("#village").dispatch_event("change")
+        print("Selected #village = 'others'")
+        page.locator("#village_others").wait_for(state="visible", timeout=10000)
+        set_text(page, "#village_others", village)
+        page.locator("#village_others").dispatch_event("change")
 
     set_text(page, "#land", clean(row[COL["land"]]))
 
@@ -330,24 +402,17 @@ def fill_farmer(page, row):
 
     set_text(page, "#cotton_sown", clean(row[COL["cotton"]]))
 
+    # Re-apply location fields once at the end so any village/form change event cannot wipe District
     if FILL_GPS_FROM_EXCEL:
-        set_text(page, "#latitude", clean(row[COL["lat"]]))
-        set_text(page, "#longitude", clean(row[COL["lon"]]))
-    else:
-        print("Skipped #latitude / #longitude / #city / #district / #pincode / "
-              "#state (site-controlled; not taken from Excel).")
+        set_row_location(page, row)
 
     print("\nForm filling completed.")
 
 
 # --------------------------------------------------------------------------
-# SUBMISSION
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
 # MAIN
 # --------------------------------------------------------------------------
 def main():
-
     print("==============================================")
     print("RASI SEEDS FARMER REGISTRATION AUTOMATION")
     if TEST_ONLY:
@@ -365,13 +430,15 @@ def main():
         start = max(1, min(int(sys.argv[1]), total))
         print(f"Starting at record {start}")
 
+    initial_lat, initial_lon = get_row_coords(rows[start - 1])
+
     print("\nStarting Chromium...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=HEADLESS)
         context = browser.new_context(
             viewport={"width": 1366, "height": 900},
             locale="en-IN",
-            geolocation={"latitude": TELHARA_LATITUDE, "longitude": TELHARA_LONGITUDE},
+            geolocation={"latitude": initial_lat, "longitude": initial_lon},
             permissions=["geolocation"],
         )
         page = context.new_page()
@@ -384,6 +451,7 @@ def main():
             "framenavigated",
             lambda fr: fr == page.main_frame and print(f"  [navigated] {fr.url[:110]}"),
         )
+
         # Log and dismiss any alert()/confirm() so it can't freeze the script.
         def handle_dialog(d):
             dialog_messages.append(d.message)
@@ -410,6 +478,19 @@ def main():
                 for w in data_warnings(row):
                     print(f"WARNING: {w}")
 
+                try:
+                    row_lat, row_lon = get_row_coords(row)
+                    context.set_geolocation({"latitude": row_lat, "longitude": row_lon})
+                    print(f"Browser geolocation set from Excel: latitude={row_lat}, longitude={row_lon}")
+                except ValueError as exc:
+                    print(f"\nERROR in Excel coordinates: {exc}")
+                    failed.append(idx)
+                    streak += 1
+                    if streak >= MAX_CONSECUTIVE_FAILURES:
+                        print(f"\nStopping: {streak} failures in a row.")
+                        break
+                    continue
+
                 # ---- open the form ------------------------------------
                 print("\nOpening Rasi Seeds form...")
                 try:
@@ -428,8 +509,6 @@ def main():
                     streak += 1
                     if streak >= MAX_CONSECUTIVE_FAILURES:
                         print(f"\nStopping: {streak} failures in a row.")
-                        break
-                    if next_step(page, "Press ENTER to continue to the next farmer, or type STOP to quit: "):
                         break
                     continue
 
@@ -464,7 +543,7 @@ def main():
                             print(f"\nStopping: {streak} submission failures in a row.")
                             break
                         continue
-                    print("Successful filing confirmed. Telhara coordinates applied for the next cycle.")
+                    print("Successful filing confirmed. Excel coordinates applied for this row.")
 
                 done += 1
                 streak = 0
